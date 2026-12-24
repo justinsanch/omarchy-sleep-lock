@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "id": "minimac.sleep",
   "name": "Sleep & Lock",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "author": "minimac",
-  "description": "When the screen turns off, locks, sleeps and shuts down: unlocked, locked, and with the lid closed",
+  "description": "Idle timers and lid actions, with lock screen customization via SirJul1337’s Lock Screen Explorer",
   "kinds": ["bar-widget", "service"],
   "entryPoints": { "barWidget": "BarWidget.qml", "service": "Service.qml" },
   "barWidget": {
     "displayName": "Sleep & Lock",
-    "description": "Choose when the screen turns off, locks, sleeps and shuts down",
+    "description": "Manage idle timers, lid actions and lock screen appearance",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

@@ -31,6 +31,15 @@ reset_state() { rm -rf "$S" "$t/cfg"; mkdir "$S"; echo na >$S/hib; echo true >$S
 n=0 bad=0
 check() { n=$((n+1)); [[ $2 == "$3" ]] && echo "ok   $1" || { bad=$((bad+1)); echo "FAIL $1"; echo "  want: $3"; echo "  got:  $2"; }; }
 log() { sed 's/ *$//' $LOG | paste -sd'|'; }
+mkdir -p "$t/plugins/minimac.sleep/bin"
+cp bin/sleep-lock "$t/plugins/minimac.sleep/bin/"
+probe="$t/plugins/minimac.sleep/bin/sleep-lock"
+dep="$t/plugins/io.github.sirjul1337.lock-explorer"
+"$probe" check-explorer; check "Explorer missing" "$?" 1
+mkdir "$dep"; touch "$dep/Bridge.js" "$dep/Designs.js"
+"$probe" check-explorer; check "Explorer incomplete" "$?" 1
+touch "$dep/LockHost.qml"
+"$probe" check-explorer; check "Explorer preview files present" "$?" 0
 STOCK=omarchy-system-lid-close CLAM=omarchy-hyprland-monitor-clamshell LOCK=omarchy-system-lock DARK='omarchy-brightness-keyboard off|omarchy-brightness-display off'
 reset_state; rm -f $S/open; bin/sleep-lock closed;                              check "plugged, awake: locks by default" "$(log)" "$LOCK|$CLAM"
 reset_state; bin/sleep-lock lock plugged off; rm -f $S/open; bin/sleep-lock closed;    check "plugged, awake, no lock: screen off" "$(log)" "$DARK|$CLAM"

@@ -19,12 +19,25 @@ BarWidget {
   readonly property int fieldWidth: Style.space(116)
   readonly property int fieldGap: Style.space(8)
 
+  property bool appearance: false
   property bool popupOpen: false
   property var info: null
   property string message: ""
   readonly property bool busy: writer.running
 
   function close() { popupOpen = false }
+  property bool explorerPresent: false
+  onAppearanceChanged: {
+    scroll.contentY = 0
+    if (appearance && !dependency.running) dependency.running = true
+    if (!appearance) explorerPresent = false
+  }
+  // Check before resolving the external QML imports. Timers remain independent.
+  Process {
+    id: dependency
+    command: [root.tool, "check-explorer"]
+    onExited: function(code) { root.explorerPresent = root.appearance && code === 0 }
+  }
   function refresh() { if (!reader.running) reader.running = true }
   function write(args) {
     if (busy) return
@@ -33,14 +46,20 @@ BarWidget {
     writer.running = true
   }
 
-  onPopupOpenChanged: if (popupOpen) { message = ""; refresh() }
+  onPopupOpenChanged: if (popupOpen) { message = ""; refresh() } else appearance = false
 
   // omarchy-shell minimac.sleep toggle
   IpcHandler {
     target: "minimac.sleep"
+    function customize(): void { root.popupOpen = true; root.appearance = true }
+    function dismiss(): void { root.close() }
     function toggle(): void { root.popupOpen = !root.popupOpen }
   }
 
+  Process {
+    id: explorer
+    command: ["omarchy-shell", "lock", "exploreFull"]
+  }
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   Process {
@@ -65,7 +84,7 @@ BarWidget {
   Timer {
     interval: 3000
     repeat: true
-    running: root.popupOpen && !root.busy
+    running: root.popupOpen && !root.busy && !root.appearance
     onTriggered: root.refresh()
   }
 
@@ -232,6 +251,7 @@ BarWidget {
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Flickable {
+      id: scroll
       anchors.fill: parent
       contentHeight: column.implicitHeight
       interactive: contentHeight > height
@@ -243,11 +263,36 @@ BarWidget {
         width: parent.width
         spacing: Style.space(8)
 
-        Label { text: strings.t("title"); font.pixelSize: Style.font.subtitle; font.bold: true }
-        Label { visible: !root.info; text: strings.t("unreadable"); width: parent.width }
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+          Repeater {
+            model: ["title", "appearance"]
+            delegate: Button {
+              required property int index
+              required property string modelData
+              width: (parent.width - parent.spacing) / 2
+              text: strings.t(modelData)
+              foreground: Commons.Color.popups.text
+              selected: root.appearance === (index === 1)
+              bordered: true
+              onClicked: { root.appearance = index === 1; if (!root.appearance) root.refresh() }
+            }
+          }
+        }
+        Loader {
+          id: customization
+          width: parent.width
+          active: root.popupOpen && root.appearance && root.explorerPresent
+          visible: active
+          source: "LockScreen.qml"
+          onLoaded: item.openExplorer.connect(function() { root.close(); explorer.running = true })
+        }
+        Note { visible: root.appearance && !dependency.running && (!root.explorerPresent || customization.status === Loader.Error); text: strings.t("unavailable") }
+        Label { visible: !root.appearance && !root.info; text: strings.t("unreadable"); width: parent.width }
 
         Column {
-          visible: !!root.info
+          visible: !!root.info && !root.appearance
           width: parent.width
           spacing: Style.space(8)
 

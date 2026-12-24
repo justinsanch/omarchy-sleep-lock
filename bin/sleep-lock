@@ -191,6 +191,12 @@ closed() {
 }
 
 case ${1:-} in
+  check-explorer)
+    # LockScreen.qml resolves these same sibling paths at load time.
+    dir=$(dirname "$0")/../../io.github.sirjul1337.lock-explorer
+    for file in Bridge.js Designs.js LockHost.qml; do
+      [[ -r $dir/$file ]] || exit 1
+    done ;;
   status) status ;;
   set) set_action "${2:-}" "${3:-}" ;;
   lock)
