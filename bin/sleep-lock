@@ -1,0 +1,208 @@
+#!/bin/bash
+# The part of the minimac.sleep plugin that reads and changes things.
+#
+#   sleep-lock status                      print the current settings as JSON
+#   sleep-lock set <situation> <action>    what closing the lid does
+#                                          situation: battery | plugged | monitor
+#                                          action: suspend | ignore | poweroff | hibernate
+#   sleep-lock lock <situation> <on|off>   lock when the closed laptop stays awake
+#   sleep-lock timer <name> <seconds>      0 is never. name: screensaver | lock | blank |
+#                                          unlocked.screenOff.P | unlocked.sleep.P |
+#                                          locked.sleep.P | locked.shutdown.P (P: battery | plugged)
+#   sleep-lock awake <on|off>              pause the screensaver, lock and sleep timers
+#   sleep-lock reset                       undo the lid, screen-off, sleep and shut down choices
+#   sleep-lock closed                      run by Hyprland when the lid closes
+#   sleep-lock act <screen-off|sleep|shutdown>   run by Service.qml when a timer is due
+#
+# systemd-logind acts on the lid, so those choices hold even if the shell is not
+# running; they live in $dropin, which sorts after Omarchy's own file. The
+# screensaver and lock times are Omarchy's, and the lock screen's own screen-off
+# time belongs to Lock Screen Explorer. Everything else is in $prefs.
+set -uo pipefail
+
+dropin=/etc/systemd/logind.conf.d/90-sleep-lock.conf
+prefs="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/sleep-lock.json"
+shell_json="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+stay_awake="$HOME/.local/state/omarchy/indicators/stay-awake"
+bindings="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
+
+login1() {
+  busctl --timeout=2 "$1" org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager "$2" 2>/dev/null
+}
+property() { local v; v=$(login1 get-property "$1") || return 1; v=${v#* }; printf '%s' "${v//\"/}"; }
+
+declare -A keys=([battery]=HandleLidSwitch [plugged]=HandleLidSwitchExternalPower [monitor]=HandleLidSwitchDocked)
+
+# Omarchy locks a closed laptop unless it is in use on another display.
+lock_wanted() {
+  local fallback=true v
+  [[ $1 == monitor ]] && fallback=false
+  v=$(jq -r --arg s "$1" '.lock[$s] | booleans' "$prefs" 2>/dev/null)
+  [[ ${v:-$fallback} == true ]]
+}
+
+# The same order logind uses: a display first, then the power source.
+situation() {
+  if omarchy-hw-external-monitors; then echo monitor
+  elif [[ $(property OnExternalPower) == true ]]; then echo plugged
+  else echo battery; fi
+}
+
+shell_time() {
+  jq -r --arg k "$1" --argjson d "$2" '.idle[$k] | if type == "number" and . >= 0 then floor else $d end' "$shell_json" 2>/dev/null || echo "$2"
+}
+
+status() {
+  local battery plugged monitor can s saver lock screen timers
+  battery=$(property HandleLidSwitch) && plugged=$(property HandleLidSwitchExternalPower) &&
+    monitor=$(property HandleLidSwitchDocked) || return 1
+  can=$(login1 call CanHibernate)
+  saver=$(shell_time screensaver 150) lock=$(shell_time lock 300)
+  # -1: this lock screen has no such setting. 0: never turns off.
+  screen=$(omarchy-shell lock status 2>/dev/null |
+    jq -c 'if (.blankMs | type) != "number" then -1 elif .keepDisplayOn then 0 else .blankMs / 1000 end' 2>/dev/null)
+  timers=$(jq -c '.timers | objects' "$prefs" 2>/dev/null)
+  local -A l
+  for s in battery plugged monitor; do lock_wanted $s && l[$s]=true || l[$s]=false; done
+  jq -nc --arg b "$battery" --arg p "$plugged" --arg m "$monitor" --arg now "$(situation)" \
+    --argjson lb "${l[battery]}" --argjson lp "${l[plugged]}" --argjson lm "${l[monitor]}" \
+    --argjson hib "$([[ $can == *'"yes"'* ]] && echo true || echo false)" \
+    --argjson custom "$([[ -e $dropin || -e $prefs ]] && echo true || echo false)" \
+    --argjson bound "$(grep -qE '^[^-]*minimac\.sleep/bin/sleep-lock' "$bindings" 2>/dev/null && echo true || echo false)" \
+    --argjson saver "$saver" --argjson lock "$lock" --argjson screen "${screen:--1}" --argjson timers "${timers:-{\}}" \
+    --argjson awake "$([[ -e $stay_awake ]] && echo true || echo false)" \
+    'def t($s; $a): {battery: ($timers[$s][$a].battery // 0), plugged: ($timers[$s][$a].plugged // 0)};
+     {timers: {screensaver: $saver, lock: $lock, blank: $screen,
+        unlocked: {screenOff: t("unlocked"; "screenOff"), sleep: t("unlocked"; "sleep")},
+        locked: {sleep: t("locked"; "sleep"), shutdown: t("locked"; "shutdown")}},
+      awake: $awake, action: {battery: $b, plugged: $p, monitor: $m}, lock: {battery: $lb, plugged: $lp, monitor: $lm},
+      now: $now, hibernate: $hib, custom: $custom, bound: $bound}'
+}
+
+# Runs as root. Takes only the fixed words below, never a path or other text.
+root_script='set -eu
+d=/etc/systemd/logind.conf.d; f=$d/90-sleep-lock.conf
+if [ "$1" = reset ]; then rm -f "$f"
+else
+  [ $# -eq 3 ]
+  for a in "$@"; do case $a in
+    ignore|suspend|hibernate|hybrid-sleep|suspend-then-hibernate|sleep|poweroff|halt|reboot|kexec|lock) ;;
+    *) exit 2 ;;
+  esac; done
+  umask 022; mkdir -p "$d"; t=$(mktemp "$d/.sleep-lock.XXXXXX")
+  printf "# Written by the minimac.sleep plugin. Delete to restore Omarchy defaults.\n[Login]\nHandleLidSwitch=%s\nHandleLidSwitchExternalPower=%s\nHandleLidSwitchDocked=%s\n" "$1" "$2" "$3" >"$t"
+  chmod 644 "$t"; mv "$t" "$f"
+fi
+systemctl reload systemd-logind || exit 5'
+
+as_root() {
+  local cmd=(/bin/sh -c "$root_script" sleep-lock "$@")
+  if sudo -n true 2>/dev/null; then
+    sudo -n "${cmd[@]}"
+  else
+    omarchy-shell -q omarchy.polkit expect "${cmd[*]}" "Sleep & Lock needs to save what closing the lid does"
+    pkexec "${cmd[@]}"
+  fi
+}
+
+save_prefs() {
+  local tmp current='{}'
+  mkdir -p "${prefs%/*}"
+  jq -e 'type == "object"' "$prefs" >/dev/null 2>&1 && current=$(<"$prefs")
+  tmp=$(mktemp "$prefs.XXXXXX") || return 1
+  if jq "$@" <<<"$current" >"$tmp"; then mv "$tmp" "$prefs"; else rm -f "$tmp"; return 1; fi
+}
+
+set_action() {
+  local s=$1 action=$2 k
+  local -A want
+  [[ -n ${keys[$s]:-} ]] || return 2
+  case $action in suspend | ignore | poweroff) ;;
+    hibernate) [[ $(login1 call CanHibernate) == *'"yes"'* ]] || { echo "hibernation is not set up" >&2; return 2; } ;;
+    *) return 2 ;;
+  esac
+  for k in battery plugged monitor; do want[$k]=$(property "${keys[$k]}") || return 1; done
+  want[$s]=$action
+  as_root "${want[battery]}" "${want[plugged]}" "${want[monitor]}" || return $?
+  # A file that sorts later would win over this one, so check what took effect.
+  [[ $(property "${keys[$s]}") == "$action" ]] || return 3
+}
+
+set_timer() {
+  local name=$1 value=$2 tmp
+  [[ $value =~ ^[0-9]{1,5}$ ]] && ((value <= 86400)) || return 2
+  case $name in
+    screensaver | lock)
+      tmp=$(mktemp "$shell_json.XXXXXX") || return 1
+      if jq --arg k "$name" --argjson v "$value" '.idle = ((.idle // {}) | .[$k] = $v)' "$shell_json" >"$tmp" && [[ -s $tmp ]]; then
+        chmod --reference="$shell_json" "$tmp"; mv "$tmp" "$shell_json"
+      else rm -f "$tmp"; return 1; fi ;;
+    blank)
+      if ((value == 0)); then [[ $(omarchy-shell lock setKeepDisplayOn on) == ok ]]; return; fi
+      [[ $(omarchy-shell lock setBlankDelay $((value * 1000))) == ok ]] &&
+        [[ $(omarchy-shell lock setKeepDisplayOn off) == ok ]] ;;
+    unlocked.screenOff.battery | unlocked.screenOff.plugged | unlocked.sleep.battery | unlocked.sleep.plugged | \
+      locked.sleep.battery | locked.sleep.plugged | locked.shutdown.battery | locked.shutdown.plugged)
+      ((value == 0 || value >= 60)) || return 2
+      save_prefs --arg k "$name" --argjson v "$value" 'setpath(["timers"] + ($k | split(".")); $v)' ;;
+    *) return 2 ;;
+  esac
+}
+
+# Exits 4 when something should keep the laptop awake; the timer asks again.
+act() {
+  local idle
+  [[ $1 =~ ^(screen-off|sleep|shutdown)$ ]] || return 2
+  [[ ! -e $stay_awake ]] || return 4
+  # Apps that asked for no idling, such as a video player or a call.
+  idle=$(omarchy-shell idle status 2>/dev/null) || return 4
+  jq -e '.stayAwake == false and (.appInhibitors | length) == 0' <<<"$idle" >/dev/null 2>&1 || return 4
+  if [[ $1 == screen-off ]]; then
+    omarchy-brightness-keyboard off >/dev/null 2>&1
+    omarchy-brightness-display off >/dev/null 2>&1
+    return
+  fi
+  # A closed lid follows the lid choices, and an update must be left to finish.
+  if omarchy-hw-laptop-closed && ! omarchy-hw-external-monitors; then return 4; fi
+  if pgrep -x 'pacman|yay|paru' >/dev/null; then return 4; fi
+  if [[ $1 == sleep ]]; then systemctl suspend; return; fi
+  [[ $(omarchy-shell lock isLocked 2>/dev/null) == true ]] || return 4
+  systemctl poweroff
+}
+
+closed() {
+  local s action
+  s=$(situation)
+  action=$(property "${keys[$s]}")
+  # Whenever the laptop will not stay awake, or anything is unclear, Omarchy's
+  # own handler runs, and it locks.
+  if [[ $action != ignore ]] || ! omarchy-hw-laptop-closed || omarchy-setup-security-passwordless-login --active; then
+    exec omarchy-system-lid-close
+  fi
+  if lock_wanted "$s"; then
+    omarchy-system-lock >/dev/null 2>&1
+  elif [[ $s != monitor ]]; then
+    # The lock screen normally turns the panel off. Opening the lid wakes it.
+    omarchy-brightness-keyboard off >/dev/null 2>&1
+    omarchy-brightness-display off >/dev/null 2>&1
+  fi
+  omarchy-hyprland-monitor-clamshell
+}
+
+case ${1:-} in
+  status) status ;;
+  set) set_action "${2:-}" "${3:-}" ;;
+  lock)
+    [[ -n ${keys[${2:-x}]:-} && ${3:-} =~ ^(on|off)$ ]] || exit 2
+    save_prefs --arg s "$2" --argjson v "$([[ $3 == on ]] && echo true || echo false)" '.lock[$s] = $v' ;;
+  reset)
+    if [[ -e $dropin ]]; then as_root reset || exit $?; fi
+    rm -f "$prefs" ;;
+  timer) set_timer "${2:-}" "${3:-}" ;;
+  awake)
+    case ${2:-} in on) omarchy-toggle-idle stay-awake ;; off) omarchy-toggle-idle allow-idle ;; *) exit 2 ;; esac >/dev/null ;;
+  act) act "${2:-}" ;;
+  closed) closed ;;
+  *) sed -n '2,18s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac

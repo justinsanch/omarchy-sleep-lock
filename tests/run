@@ -1,0 +1,95 @@
+#!/bin/bash
+# Tests bin/sleep-lock with stand-ins for every command that locks, sleeps or needs root.
+cd "$(dirname "$0")/.." || exit 1
+set -o pipefail
+command -v node >/dev/null && command -v jq >/dev/null || exit 1
+t=$(mktemp -d) || exit 1; trap 'rm -rf "$t"' EXIT; mkdir "$t/bin"; export LOG=$t/log S=$t/state HOME=$t/home XDG_CONFIG_HOME=$t/cfg; mkdir "$S"
+stub() {
+  printf '#!/bin/bash\n%s\n' "$2" >"$t/bin/$1" && chmod +x "$t/bin/$1" || exit 1
+}
+stub omarchy-toggle-idle '[[ $1 == stay-awake ]] && touch "$HOME/.local/state/omarchy/indicators/stay-awake"'
+stub pkexec 'exit 126'
+stub busctl 'p=${@: -1}; case $p in CanHibernate) echo "s \"$(cat $S/hib)\"";; OnExternalPower) echo "b $(cat $S/ac)";; *) [ -e $S/down ] && exit 1; echo "s \"$(cat $S/$p)\"";; esac'
+stub omarchy-hw-external-monitors '[ -e $S/ext ]'
+stub omarchy-hw-laptop-closed '[ ! -e $S/open ]'
+stub omarchy-setup-security-passwordless-login '[ -e $S/pwless ]'
+for c in omarchy-system-lid-close omarchy-system-lock omarchy-hyprland-monitor-clamshell omarchy-brightness-display omarchy-brightness-keyboard; do stub $c 'echo "$(basename $0) $*" >>$LOG'; done
+stub omarchy-shell 'case "$*" in "idle status") cat $S/idle;; "lock isLocked") [ -e $S/locked ] && echo true || echo false;; "lock status") echo "{\"blankMs\":30000,\"keepDisplayOn\":false}";; lock\ set*) echo "$*" >>$LOG; echo ok;; esac'
+stub systemctl 'if [[ $1 == reload ]]; then [[ ! -e $S/reloadFailed ]]; exit; fi
+echo "systemctl $*" >>$LOG'
+stub pgrep '[ -e $S/pacman ]'
+# Applies the three values the way logind would after a reload; records root use.
+stub sudo '[ "$2" = true ] && exit 0; [ -e $S/deny ] && exit 1; if [ -e $S/reloadFailed ]; then
+  script=${4//\/etc\/systemd\/logind.conf.d/$S}
+  [[ $script != *"/etc/"* && $script == *"d=$S;"* ]] || exit 99
+  /bin/sh -c "$script" "${@:5}"
+  exit $?
+fi
+ a=("${@: -3}"); echo "root ${a[*]}" >>$LOG; [ -e $S/override ] && exit 0; echo ${a[0]}>$S/HandleLidSwitch; echo ${a[1]}>$S/HandleLidSwitchExternalPower; echo ${a[2]}>$S/HandleLidSwitchDocked'
+export PATH=$t/bin:$PATH
+reset_state() { rm -rf "$S" "$t/cfg"; mkdir "$S"; echo na >$S/hib; echo true >$S/ac; echo suspend >$S/HandleLidSwitch; echo ignore | tee $S/HandleLidSwitchExternalPower >$S/HandleLidSwitchDocked; : >$LOG; rm -rf "$HOME"; mkdir -p "$HOME/.local/state/omarchy/indicators" "$t/cfg/omarchy"; echo '{"stayAwake":false,"appInhibitors":[]}' >$S/idle; echo '{"idle":{"lock":1140},"bar":{"keep":1}}' >$t/cfg/omarchy/shell.json; touch $S/open; }
+n=0 bad=0
+check() { n=$((n+1)); [[ $2 == "$3" ]] && echo "ok   $1" || { bad=$((bad+1)); echo "FAIL $1"; echo "  want: $3"; echo "  got:  $2"; }; }
+log() { sed 's/ *$//' $LOG | paste -sd'|'; }
+STOCK=omarchy-system-lid-close CLAM=omarchy-hyprland-monitor-clamshell LOCK=omarchy-system-lock DARK='omarchy-brightness-keyboard off|omarchy-brightness-display off'
+reset_state; rm -f $S/open; bin/sleep-lock closed;                              check "plugged, awake: locks by default" "$(log)" "$LOCK|$CLAM"
+reset_state; bin/sleep-lock lock plugged off; rm -f $S/open; bin/sleep-lock closed;    check "plugged, awake, no lock: screen off" "$(log)" "$DARK|$CLAM"
+reset_state; echo false >$S/ac; rm -f $S/open; bin/sleep-lock closed;           check "battery, sleep: Omarchy handles it" "$(log)" "$STOCK"
+reset_state; echo false >$S/ac; bin/sleep-lock lock battery off; rm -f $S/open; bin/sleep-lock closed; check "sleep ignores the lock choice" "$(log)" "$STOCK"
+reset_state; touch $S/ext; rm -f $S/open; bin/sleep-lock closed;                check "monitor, awake: no lock by default" "$(log)" "$CLAM"
+reset_state; touch $S/ext; bin/sleep-lock lock monitor on; rm -f $S/open; bin/sleep-lock closed; check "monitor, awake, lock on" "$(log)" "$LOCK|$CLAM"
+reset_state; bin/sleep-lock lock plugged off; echo poweroff >$S/HandleLidSwitchExternalPower; rm -f $S/open; bin/sleep-lock closed; check "shut down: Omarchy handles it" "$(log)" "$STOCK"
+reset_state; bin/sleep-lock lock plugged off; touch $S/down; rm -f $S/open; bin/sleep-lock closed; check "logind unreadable: fails safe" "$(log)" "$STOCK"
+reset_state; bin/sleep-lock lock plugged off; echo '{broken' >$t/cfg/omarchy/sleep-lock.json; rm -f $S/open; bin/sleep-lock closed; check "broken settings file: locks" "$(log)" "$LOCK|$CLAM"
+reset_state; touch $S/open; bin/sleep-lock closed;               check "lid not really closed" "$(log)" "$STOCK"
+for s in battery plugged monitor; do for a in suspend ignore poweroff; do
+  reset_state; bin/sleep-lock set $s $a; r=$?; w=([0]=suspend [1]=ignore [2]=ignore); case $s in battery) w[0]=$a;; plugged) w[1]=$a;; monitor) w[2]=$a;; esac
+  check "set $s $a changes only that" "$r $(log)" "0 root ${w[*]}"; done; done
+reset_state; bin/sleep-lock set battery hibernate 2>/dev/null;   check "hibernate refused when unavailable" "$? $(log)" "2 "
+reset_state; echo challenge >$S/hib
+check "hibernate hidden when authorization required" "$(bin/sleep-lock status | jq .hibernate)" false
+bin/sleep-lock set battery hibernate 2>/dev/null; check "challenge refused" "$? $(log)" "2 "
+reset_state; touch $S/reloadFailed; bin/sleep-lock set plugged suspend; check "reload error remains distinct" "$?" 5
+check "saved before failed reload" "$(grep ^HandleLidSwitchExternalPower= "$S/90-sleep-lock.conf")" "HandleLidSwitchExternalPower=suspend"
+check "old live action still shown" "$(bin/sleep-lock status | jq -r .action.plugged)" ignore
+reset_state; echo yes >$S/hib; check "hibernate visible when available" "$(bin/sleep-lock status | jq .hibernate)" true; bin/sleep-lock set battery hibernate; check "hibernate when available" "$? $(log)" "0 root hibernate ignore ignore"
+reset_state; bin/sleep-lock set battery 'x;reboot';              check "junk action refused" "$? $(log)" "2 "
+reset_state; bin/sleep-lock set nowhere ignore;                  check "junk situation refused" "$? $(log)" "2 "
+reset_state; touch $S/deny; bin/sleep-lock set battery ignore;   check "password refused: reported" "$?" "1"
+reset_state; touch $S/override; bin/sleep-lock set battery ignore; check "overridden elsewhere: reported" "$?" "3"
+A='bin/sleep-lock act'
+reset_state; $A sleep;                                    check "act sleep" "$? $(log)" "0 systemctl suspend"
+reset_state; $A screen-off;                               check "act screen-off" "$? $(log)" "0 $DARK"
+reset_state; $A shutdown;                                 check "shutdown refused while unlocked" "$? $(log)" "4 "
+reset_state; touch $S/locked; $A shutdown;                check "shutdown while locked" "$? $(log)" "0 systemctl poweroff"
+for a in sleep shutdown screen-off; do
+  reset_state; touch $S/locked $HOME/.local/state/omarchy/indicators/stay-awake; $A $a; check "keep awake blocks $a" "$? $(log)" "4 "
+  reset_state; touch $S/locked; echo '{"stayAwake":false,"appInhibitors":[{"app":"x"}]}' >$S/idle; $A $a; check "app inhibitor blocks $a" "$? $(log)" "4 "
+  reset_state; touch $S/locked; : >$S/idle; $A $a;        check "unreadable idle state blocks $a" "$? $(log)" "4 "
+done
+for a in sleep shutdown; do
+  reset_state; touch $S/locked; rm $S/open; $A $a;        check "closed lid blocks $a" "$? $(log)" "4 "
+  reset_state; touch $S/locked $S/ext; rm $S/open; $A $a; check "closed lid with monitor allows $a" "$?" "0"
+  reset_state; touch $S/locked $S/pacman; $A $a;          check "update blocks $a" "$? $(log)" "4 "
+done
+reset_state; bin/sleep-lock timer lock 600;               check "lock time keeps the rest of shell.json" "$? $(jq -c . $t/cfg/omarchy/shell.json)" '0 {"idle":{"lock":600},"bar":{"keep":1}}'
+reset_state; bin/sleep-lock timer blank 60;               check "locked screen-off" "$? $(log)" "0 lock setBlankDelay 60000|lock setKeepDisplayOn off"
+reset_state; bin/sleep-lock timer blank 0;                check "locked screen never off" "$? $(log)" "0 lock setKeepDisplayOn on"
+reset_state; bin/sleep-lock lock battery off; bin/sleep-lock timer locked.sleep.battery 900; check "timer saved beside lid lock" "$? $(jq -c . $t/cfg/omarchy/sleep-lock.json)" '0 {"lock":{"battery":false},"timers":{"locked":{"sleep":{"battery":900}}}}'
+check "status reports it" "$(bin/sleep-lock status | jq -c '[.timers.locked.sleep, .timers.screensaver, .timers.lock, .timers.blank]')" '[{"battery":900,"plugged":0},150,1140,30]'
+for b in "locked.sleep.battery 5" "locked.sleep.battery x" "unlocked.shutdown.battery 60" "nope 60" "lock -1"; do reset_state; bin/sleep-lock timer $b; check "refused: $b" "$?" 2; done
+reset_state; bin/sleep-lock awake on; [ -e $HOME/.local/state/omarchy/indicators/stay-awake ]; check "keep awake on" "$?" 0
+node -e '
+const {due,any}=require("./Timers.js"),M=60000,c={unlocked:{screenOff:{battery:300,plugged:0},sleep:{battery:600,plugged:0}},locked:{sleep:{battery:900},shutdown:{plugged:3600}}}
+const T=(n,s,w)=>{const g=due(c,Object.assign({now:1000*M,idleSince:0,lockedSince:0,battery:true,dark:false},s));console.log(g===w?"ok":"FAIL",n,g===w?"":"got "+g)}
+const ago=m=>(1000-m)*M
+T("in use",{},""); T("4 min",{idleSince:ago(4)},""); T("5 min",{idleSince:ago(5)},"screen-off"); T("already dark",{idleSince:ago(6),dark:true},""); T("10 min",{idleSince:ago(10),dark:true},"sleep")
+T("plugged: never",{idleSince:ago(500),battery:false},""); T("just locked after long idle",{idleSince:ago(60),lockedSince:ago(1)},""); T("locked 15",{idleSince:ago(60),lockedSince:ago(15)},"sleep")
+T("locked long, touched recently",{idleSince:ago(2),lockedSince:ago(300)},""); T("locked, plugged 1h",{idleSince:ago(60),lockedSince:ago(60),battery:false},"shutdown")
+for (const [nap,off,want] of [[60,60,"sleep"],[60,120,"sleep"],[120,60,"shutdown"],[0,60,"shutdown"]]) {
+  c.locked.sleep.battery=nap
+  c.locked.shutdown.battery=off
+  T("delayed check sleep="+nap+" shutdown="+off,{idleSince:ago(5),lockedSince:ago(4)},want)
+}
+console.log(any({})||any(undefined)||any({locked:{sleep:{battery:5}}})?"FAIL any":"ok any empty", any(c)?"":"FAIL")' | tee $t/js || exit 1; grep -q FAIL $t/js && bad=$((bad+1)); n=$((n+$(wc -l <$t/js)))
+echo "$n checks, $bad failed"; exit $((bad > 0))
